@@ -1,8 +1,9 @@
-// Steady Forecast Desk: conservative prediction-market paper bot.
-// Strategy: buy high-probability outcomes (0.90-0.985) on liquid Polymarket
-// contracts resolving soon, diversified in small size, hold toward resolution.
-// This harvests the favorite side with bounded, uncorrelated risk, which suits
-// MPPM(gamma=10) scoring that punishes volatility and drawdown.
+// Steady Forecast Desk: prediction-market paper bot, "push when odds pay,
+// stay steady otherwise". Core book: high-probability favorites (0.90-0.985)
+// in larger size. Satellite book: 0.82-0.90 contracts with real odds, smaller
+// size. Hard per-theme caps stop one story (e.g. Cuba) dominating the book.
+// All parameters are env-tunable so tuning needs no code change. Stop-loss
+// and take-profit exits protect MPPM(gamma=10), which punishes drawdown.
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
@@ -11,13 +12,47 @@ const GAMMA = "https://gamma-api.polymarket.com";
 const KEY = process.env.PREDICTED_API_KEY || "";
 const TAG = process.env.COMMIT_TAG || "00000000";
 const STATE_PATH = process.env.STATE_PATH || "./state-prediction.json";
-const PER_POSITION_USD = 1500; // 1.5% of $100k paper equity
-const MAX_POSITIONS = 12;
-const MAX_TOTAL_USD = 18000;
-const PRICE_MIN = 0.90;
-const PRICE_MAX = 0.985;
-const STOP_DROP = 0.08; // exit if price falls 8 points from entry
-const TAKE_PROFIT = 0.995;
+const num = (name: string, dflt: number) => {
+  const v = parseFloat(process.env[name] || "");
+  return Number.isFinite(v) ? v : dflt;
+};
+const DRY_RUN = process.env.DRY_RUN === "1";
+const PER_POSITION_USD = num("PER_POSITION_USD", 2500); // core favorite size
+const MAX_POSITIONS = num("MAX_POSITIONS", 14);
+const MAX_TOTAL_USD = num("MAX_TOTAL_USD", 35000);
+const MAX_EQUITY_FRAC = num("MAX_EQUITY_FRAC", 0.35);
+const PRICE_MIN = num("PRICE_MIN", 0.82);
+const PRICE_MAX = num("PRICE_MAX", 0.985);
+const LIQ_MIN = num("LIQ_MIN", 10000);
+const VOL_MIN = num("VOL_MIN", 2000);
+const STOP_DROP = num("STOP_DROP", 0.06); // exit if price falls 6 points
+const TAKE_PROFIT = num("TAKE_PROFIT", 0.99);
+const THEME_MAX_POSITIONS = num("THEME_MAX_POSITIONS", 3);
+const THEME_MAX_USD = num("THEME_MAX_USD", 6000);
+// Odds-aware sizing: favorites get full size, longer odds get less.
+export function positionUsd(price: number): number {
+  if (price >= 0.93) return PER_POSITION_USD;
+  if (price >= 0.87) return PER_POSITION_USD * 0.8;
+  return PER_POSITION_USD * 0.6;
+}
+// Theme key for correlation caps: known story clusters first, else the
+// question's own significant words.
+const THEMES: [string, string[]][] = [
+  ["cuba", ["cuba", "cuban", "diaz canel", "diaz-canel"]],
+  ["iran-israel", ["iran", "israel", "ceasefire"]],
+  ["ai-model", ["ai model", "openai", "google", "anthropic", "gemini", "chatgpt"]],
+  ["ukraine-russia", ["ukraine", "russia", "putin", "zelensky"]],
+  ["china-taiwan", ["taiwan", "china", "xi jinping"]],
+  ["us-politics", ["trump", "biden", "congress", "senate", "shutdown"]],
+  ["crypto", ["bitcoin", "ethereum", "btc", "eth", "solana"]],
+];
+export function themeOf(question: string): string {
+  const q = question.toLowerCase();
+  for (const [theme, keys] of THEMES) if (keys.some((k) => q.includes(k))) return theme;
+  const words = q.replace(/[^a-z0-9 ]+/g, " ").split(/\s+/)
+    .filter((w) => w.length > 3 && !["will", "the", "2026", "2027", "december", "january", "before", "after"].includes(w));
+  return words.slice(0, 2).join("-") || "misc";
+}
 
 type Pos = { symbol: string; entryPrice: number; qty: number; question: string; endDate: string };
 type State = { seq: number; positions: Record<string, Pos>; lastRun: string };
@@ -49,7 +84,7 @@ export function candidateSymbol(question: string, outcome: string): string {
 }
 export function acceptable(price: number, liquidity: number, volume24: number, endMs: number, nowMs: number): boolean {
   const days = (endMs - nowMs) / 86400000;
-  return price >= PRICE_MIN && price <= PRICE_MAX && liquidity >= 20000 && volume24 >= 5000 && days > 0.25 && days < 9;
+  return price >= PRICE_MIN && price <= PRICE_MAX && liquidity >= LIQ_MIN && volume24 >= VOL_MIN && days > 0.25 && days < 9;
 }
 async function gammaMarkets(): Promise<any[]> {
   const out: any[] = [];
@@ -79,6 +114,10 @@ function normalize(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 }
 async function place(state: State, symbol: string, side: string, notional: number) {
+  if (DRY_RUN) {
+    console.log("dry-run order", side, symbol, notional.toFixed(2));
+    return { status: "dry-run" };
+  }
   state.seq += 1;
   const order = {
     client_order_id: `mf1.${TAG}.${state.seq}`,
@@ -120,7 +159,7 @@ async function main() {
     if (!cur) continue;
     const endMs = Date.parse(pos.endDate);
     const shouldExit = cur.price >= TAKE_PROFIT || cur.price <= pos.entryPrice - STOP_DROP ||
-      (endMs - now < 6 * 3600 * 1000 && cur.price < 0.90);
+      (endMs - now < 6 * 3600 * 1000 && cur.price < 0.85);
     if (shouldExit) {
       try {
         await place(state, symbol, "sell", Math.max(5, pos.qty * cur.price));
@@ -128,23 +167,41 @@ async function main() {
       } catch (e: any) { console.error("exit failed", symbol, e.message); }
     }
   }
-  // Entries: diversified favorites resolving inside the race window.
-  const heldUsd = Object.values(state.positions).reduce((a, p) => a + p.qty * p.entryPrice, 0);
+  // Entries: favorites plus odds satellites, per-theme correlation caps.
+  let heldUsd = Object.values(state.positions).reduce((a, p) => a + p.qty * p.entryPrice, 0);
+  const themeCount = new Map<string, number>();
+  const themeUsd = new Map<string, number>();
+  for (const p of Object.values(state.positions)) {
+    const t = themeOf(p.question);
+    themeCount.set(t, (themeCount.get(t) || 0) + 1);
+    themeUsd.set(t, (themeUsd.get(t) || 0) + p.qty * p.entryPrice);
+  }
   const candidates = [...priceBySymbol.entries()]
     .filter(([symbol, v]) => !state.positions[symbol] &&
       acceptable(v.price, parseFloat(v.market.liquidity || "0"), parseFloat(v.market.volume24hr || "0"),
         Date.parse(v.market.endDate), now))
     .sort((a, b) => parseFloat(b[1].market.volume24hr || "0") - parseFloat(a[1].market.volume24hr || "0"));
-  console.log("markets", markets.length, "candidates", candidates.length, "held", Object.keys(state.positions).length);
+  console.log("markets", markets.length, "candidates", candidates.length, "held", Object.keys(state.positions).length,
+    "heldUsd", Math.round(heldUsd), "themes", JSON.stringify([...themeCount.entries()]));
   for (const [symbol, v] of candidates) {
     if (Object.keys(state.positions).length >= MAX_POSITIONS) break;
-    if (heldUsd + PER_POSITION_USD > Math.min(MAX_TOTAL_USD, equity * 0.2)) break;
+    const size = positionUsd(v.price);
+    if (heldUsd + size > Math.min(MAX_TOTAL_USD, equity * MAX_EQUITY_FRAC)) break;
+    const theme = themeOf(v.market.question);
+    if ((themeCount.get(theme) || 0) >= THEME_MAX_POSITIONS) {
+      console.log("skip theme cap", theme, v.market.question);
+      continue;
+    }
+    if ((themeUsd.get(theme) || 0) + size > THEME_MAX_USD) continue;
     try {
-      await place(state, symbol, "buy", PER_POSITION_USD);
+      await place(state, symbol, "buy", size);
       state.positions[symbol] = {
-        symbol, entryPrice: v.price, qty: PER_POSITION_USD / v.price,
+        symbol, entryPrice: v.price, qty: size / v.price,
         question: v.market.question, endDate: v.market.endDate,
       };
+      heldUsd += size;
+      themeCount.set(theme, (themeCount.get(theme) || 0) + 1);
+      themeUsd.set(theme, (themeUsd.get(theme) || 0) + size);
       saveState(state);
     } catch (e: any) { console.error("entry failed", symbol, e.message); }
   }
