@@ -4,6 +4,11 @@
 // size. Hard per-theme caps stop one story (e.g. Cuba) dominating the book.
 // All parameters are env-tunable so tuning needs no code change. Stop-loss
 // and take-profit exits protect MPPM(gamma=10), which punishes drawdown.
+// Exits are driven by /v1/positions (authoritative qty, avg_cost and
+// mark_price = the bid a long closes at), never by the curated
+// /v1/instruments list: a held contract can leave that list and become
+// close_only, and it must still be stop-lossable. Gamma search by question
+// is the fallback price when the venue has no mark.
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
@@ -129,6 +134,45 @@ async function place(state: State, symbol: string, side: string, notional: numbe
   saveState(state);
   return res;
 }
+// Exit by exact qty with position_effect=close: the only order a close_only
+// or resolution-disputed contract still accepts, and it can never overshoot
+// flat or leave a dust remainder the way a notional sell can.
+async function placeClose(state: State, symbol: string, qty: number) {
+  if (DRY_RUN) {
+    console.log("dry-run close", symbol, qty);
+    return { status: "dry-run" };
+  }
+  state.seq += 1;
+  const order = {
+    client_order_id: `mf1.${TAG}.${state.seq}`,
+    symbol, asset_class: "prediction", side: "sell", type: "market",
+    time_in_force: "gtc", qty: qty.toFixed(6), position_effect: "close",
+  };
+  const res = await api("/v1/orders", { method: "POST", body: JSON.stringify(order) });
+  console.log("order", order.client_order_id, "sell-close", symbol, order.qty, res.order?.status || res.status || "accepted");
+  saveState(state);
+  return res;
+}
+// Fallback price for a held contract with no venue mark: search Gamma by the
+// exact question and read the matching outcome price.
+async function gammaPriceByQuestion(question: string, symbol: string): Promise<number | null> {
+  try {
+    const r = await fetch(`${GAMMA}/public-search?q=${encodeURIComponent(question)}&limit_per_type=10`);
+    if (!r.ok) return null;
+    const body = await r.json();
+    const side = symbol.endsWith("_YES.POLYMARKET") ? "yes" : "no";
+    for (const ev of body.events || []) {
+      for (const m of ev.markets || []) {
+        if (normalize(m.question || "") !== normalize(question)) continue;
+        const outcomes = JSON.parse(m.outcomes || "[]");
+        const prices = JSON.parse(m.outcomePrices || "[]");
+        const idx = outcomes.findIndex((o: string) => normalize(o) === side);
+        if (idx >= 0 && Number.isFinite(parseFloat(prices[idx]))) return parseFloat(prices[idx]);
+      }
+    }
+  } catch { /* fall through to unpriced handling */ }
+  return null;
+}
 async function main() {
   if (!KEY) throw new Error("PREDICTED_API_KEY not set");
   const state = loadState();
@@ -153,20 +197,62 @@ async function main() {
     priceBySymbol.set(inst.symbol, { price: parseFloat(prices[idx]), market: m, outcome: outcomes[idx] });
   }
   console.log("instruments", instruments.length, "priced", priceBySymbol.size);
-  // Exits first: take profit near certainty, stop on adverse move.
+  // Reconcile with the venue: /v1/positions is the source of truth for what
+  // is held, at what cost, and at what mark. Local state only remembers the
+  // question and end date. This covers contracts that left the curated
+  // instruments list (close_only) and any fill drift.
+  const live = await api("/v1/positions");
+  const liveBySymbol = new Map<string, any>();
+  for (const p of live.items || []) {
+    if (p.asset_class !== "prediction" || parseFloat(p.qty) <= 0) continue;
+    liveBySymbol.set(p.symbol, p);
+    const known = state.positions[p.symbol];
+    state.positions[p.symbol] = {
+      symbol: p.symbol,
+      entryPrice: parseFloat(p.avg_cost),
+      qty: parseFloat(p.qty),
+      question: known?.question || p.symbol,
+      endDate: known?.endDate || "2099-01-01T00:00:00Z",
+    };
+  }
+  for (const symbol of Object.keys(state.positions)) {
+    if (!liveBySymbol.has(symbol)) delete state.positions[symbol];
+  }
+  const unlisted = [...liveBySymbol.keys()].filter((s) => !instruments.some((i) => i.symbol === s));
+  console.log("live positions", liveBySymbol.size, "not in instruments list", unlisted.length, unlisted.join(","));
+  // Exits first: take profit near certainty, stop on adverse move. Price
+  // priority: venue mark_price (the bid a long closes at), then Gamma
+  // matched price, then Gamma search by question. Never silently skip a
+  // held contract for lack of a quote.
   for (const [symbol, pos] of Object.entries(state.positions)) {
-    const cur = priceBySymbol.get(symbol);
-    if (!cur) continue;
+    const livePos = liveBySymbol.get(symbol);
+    let price: number | null = livePos?.mark_price != null ? parseFloat(livePos.mark_price) : null;
+    let source = "mark";
+    if (price == null || !Number.isFinite(price)) {
+      price = priceBySymbol.get(symbol)?.price ?? null;
+      source = "gamma-list";
+    }
+    if (price == null) {
+      price = await gammaPriceByQuestion(pos.question, symbol);
+      source = "gamma-search";
+    }
+    if (price == null) {
+      console.error("UNPRICED held position, cannot evaluate exit", symbol);
+      continue;
+    }
     const endMs = Date.parse(pos.endDate);
-    const shouldExit = cur.price >= TAKE_PROFIT || cur.price <= pos.entryPrice - STOP_DROP ||
-      (endMs - now < 6 * 3600 * 1000 && cur.price < 0.85);
-    if (shouldExit) {
+    const reason = price >= TAKE_PROFIT ? "take-profit"
+      : price <= pos.entryPrice - STOP_DROP ? "stop-loss"
+      : (endMs - now < 6 * 3600 * 1000 && price < 0.85) ? "near-expiry-weak" : null;
+    console.log("held", symbol, "entry", pos.entryPrice.toFixed(4), "price", price.toFixed(4), source, reason || "hold");
+    if (reason) {
       try {
-        await place(state, symbol, "sell", Math.max(5, pos.qty * cur.price));
+        await placeClose(state, symbol, pos.qty);
         delete state.positions[symbol];
       } catch (e: any) { console.error("exit failed", symbol, e.message); }
     }
   }
+  saveState(state);
   // Entries: favorites plus odds satellites, per-theme correlation caps.
   let heldUsd = Object.values(state.positions).reduce((a, p) => a + p.qty * p.entryPrice, 0);
   const themeCount = new Map<string, number>();
