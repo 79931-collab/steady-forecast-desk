@@ -142,11 +142,16 @@ async function placeClose(state: State, symbol: string, qty: number) {
     console.log("dry-run close", symbol, qty);
     return { status: "dry-run" };
   }
+  // Venue qty increment is 0.01: fractional share counts from notional buys
+  // (e.g. 3568.702912) are refused with qty_increment, which silently
+  // disabled every stop-loss. Floor to the increment; dust <0.01 remains.
+  const q = Math.floor(qty * 100) / 100;
+  if (q <= 0) return { status: "dust" };
   state.seq += 1;
   const order = {
     client_order_id: `mf1.${TAG}.${state.seq}`,
     symbol, asset_class: "prediction", side: "sell", type: "market",
-    time_in_force: "gtc", qty: qty.toFixed(6), position_effect: "close",
+    time_in_force: "gtc", qty: q.toFixed(2), position_effect: "close",
   };
   const res = await api("/v1/orders", { method: "POST", body: JSON.stringify(order) });
   console.log("order", order.client_order_id, "sell-close", symbol, order.qty, res.order?.status || res.status || "accepted");
